@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 
 from kornia_rs.augmentations import ColorJitter
-from kornia_rs.image import Image
+from kornia_rs.image import ColorSpace, Image
 
 # Shared best-of-N bench helper. ``benchmarks/`` is on the pythonpath
 # via ``pyproject.toml [tool.pytest.ini_options]``.
@@ -205,6 +205,13 @@ def test_perf_normalize(img_u8_1080p):
            lambda: img_u8_1080p.normalize(mean, std), ceiling_ms=300.0)
 
 
+def test_perf_color_jitter_brightness_last(img_u8_1080p):
+    jitter = ColorJitter()
+    params = dict(brightness=0.1, contrast=1.0, saturation=1.2, hue=0.1, order=[2, 3, 0])
+    _bench("ColorJitter brightness last 1080p RGB u8",
+           lambda: jitter(img_u8_1080p, params=params), ceiling_ms=300.0)
+
+
 def test_perf_adjust_brightness(img_u8_1080p):
     _bench("adjust_brightness 1080p u8",
            lambda: img_u8_1080p.adjust_brightness(0.2), ceiling_ms=100.0)
@@ -225,19 +232,27 @@ def test_perf_adjust_hue(img_u8_1080p):
            lambda: img_u8_1080p.adjust_hue(0.1), ceiling_ms=200.0)
 
 
+_COLOR_LAYOUTS = [
+    (3, "BGR", ColorSpace.Bgr),
+    (4, "BGRA", ColorSpace.Bgra),
+    (4, "RGBA", ColorSpace.Rgba),
+]
+
+
+@pytest.mark.parametrize("channels, mode, color_space", _COLOR_LAYOUTS)
 @pytest.mark.parametrize("method, factor", [("adjust_saturation", 1.2), ("adjust_hue", 0.1)])
-def test_perf_adjust_rgba(method, factor):
-    adjust = getattr(Image(_u8(1080, 1920, 4)), method)
-    _bench(f"{method} 1080p RGBA u8", lambda: adjust(factor), ceiling_ms=200.0)
+def test_perf_adjust_color(channels, mode, color_space, method, factor):
+    adjust = getattr(Image(_u8(1080, 1920, channels), color_space=color_space), method)
+    _bench(f"{method} 1080p {mode} u8", lambda: adjust(factor), ceiling_ms=200.0)
 
 
-@pytest.mark.parametrize("channels, mode", [(3, "RGB"), (4, "RGBA")])
+@pytest.mark.parametrize("channels, mode, color_space", [(3, "RGB", ColorSpace.Rgb), *_COLOR_LAYOUTS])
 @pytest.mark.parametrize("label, saturation, hue, order", [
     ("linear", 1.0, 0.0, [0, 1]),
     ("mixed", 1.2, 0.1, [0, 2, 1, 3]),
 ])
-def test_perf_color_jitter(channels, mode, label, saturation, hue, order):
-    img = Image(_u8(1080, 1920, channels))
+def test_perf_color_jitter(channels, mode, color_space, label, saturation, hue, order):
+    img = Image(_u8(1080, 1920, channels), color_space=color_space)
     jitter = ColorJitter()
     params = dict(brightness=0.1, contrast=0.8, saturation=saturation, hue=hue, order=order)
     _bench(f"ColorJitter {label} 1080p {mode} u8",

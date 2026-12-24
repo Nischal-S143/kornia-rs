@@ -437,6 +437,66 @@ class TestTransforms:
         assert resized.width == 50
         assert resized.height == 40
 
+    @pytest.mark.parametrize("channels", [1, 3, 4])
+    @pytest.mark.parametrize("antialias", [True, False])
+    @pytest.mark.parametrize("mode", ["bilinear", "bicubic", "lanczos"])
+    def test_resize_channels_match_functional_rgb(self, channels, mode, antialias):
+        data = np.random.default_rng(3).integers(0, 256, (13, 17, channels), dtype=np.uint8)
+        out = Image.frombuffer(data).resize(7, 5, mode, antialias).data
+        assert out.shape == (5, 7, channels)
+        for ch in range(channels):
+            rgb = np.repeat(data[..., ch:ch + 1], 3, axis=2)
+            expected = K.imgproc.resize(rgb, (5, 7), mode, antialias)[..., 0]
+            np.testing.assert_array_equal(out[..., ch], expected)
+
+    @pytest.mark.parametrize("shape, default", [
+        ((9, 11, 1), "bilinear"),
+        ((9, 11, 3), "bilinear"),
+        ((9, 11, 4), "bilinear"),
+        ((9, 11, 2), "nearest"),
+        ((1, 11, 1), "nearest"),
+        ((9, 1, 4), "nearest"),
+    ])
+    def test_resize_default_mode(self, shape, default):
+        img = Image.frombuffer(np.random.default_rng(5).integers(0, 256, shape, dtype=np.uint8))
+        out = img.resize(4, 3).data
+        np.testing.assert_array_equal(out, img.resize(4, 3, default).data)
+        if default == "bilinear":
+            assert not np.array_equal(out, img.resize(4, 3, "nearest").data)
+
+    @pytest.mark.parametrize("channels", [1, 3, 4])
+    @pytest.mark.parametrize("mode", ["nearest", "bilinear", "bicubic", "lanczos"])
+    def test_resize_empty_output(self, channels, mode):
+        img = Image.frombuffer(np.ones((9, 11, channels), dtype=np.uint8))
+        assert img.resize(0, 3, mode).data.shape == (3, 0, channels)
+        assert img.resize(4, 0, mode).data.shape == (0, 4, channels)
+
+    @pytest.mark.parametrize("channels", [1, 3, 4])
+    @pytest.mark.parametrize("mode", ["nearest", "bicubic", "lanczos"])
+    def test_resize_one_pixel_axis(self, channels, mode):
+        # One row or column of one color stays that color.
+        pixel = np.arange(40, 40 + channels, dtype=np.uint8)
+        for shape in [(1, 11, channels), (9, 1, channels)]:
+            img = Image.frombuffer(np.broadcast_to(pixel, shape).copy())
+            out = img.resize(4, 3, mode).data
+            np.testing.assert_array_equal(out, np.broadcast_to(pixel, (3, 4, channels)))
+
+    @pytest.mark.parametrize("shape, mode", [
+        ((9, 11, 1), "nonsense"),
+        ((9, 11, 2), "nonsense"),
+        ((9, 11, 3), "nonsense"),
+        ((9, 11, 4), "nonsense"),
+        ((9, 11, 2), "bilinear"),
+        ((9, 11, 5), "lanczos"),
+        ((1, 11, 1), "bilinear"),
+        ((9, 1, 3), "bilinear"),
+        ((0, 11, 4), "bicubic"),
+    ])
+    def test_resize_unsupported_raises(self, shape, mode):
+        img = Image.frombuffer(np.zeros(shape, dtype=np.uint8))
+        with pytest.raises(ValueError):
+            img.resize(4, 3, mode)
+
     def test_flip_horizontal(self):
         data = np.arange(12, dtype=np.uint8).reshape(2, 2, 3)
         img = Image.frombuffer(data)
@@ -605,6 +665,37 @@ class TestColor:
         assert result == gray
 
 
+@pytest.mark.parametrize("channels, color_space", [(3, ColorSpace.Bgr), (4, ColorSpace.Bgra)])
+@pytest.mark.parametrize("adjust", [
+    pytest.param(lambda img: img.adjust_saturation(0.0), id="saturation"),
+    pytest.param(lambda img: img.adjust_hue(-0.2), id="hue"),
+    pytest.param(lambda img: ColorJitter()(img, params=dict(
+        brightness=0.1, contrast=0.8, saturation=1.4, hue=-0.2, order=[0, 2, 1, 3],
+    )), id="jitter-mixed"),
+    pytest.param(lambda img: ColorJitter()(img, params=dict(
+        brightness=0.1, contrast=0.8, saturation=1.0, hue=0.0, order=[0, 1],
+    )), id="jitter-linear"),
+])
+def test_bgr_adjustments_match_rgb(channels, color_space, adjust):
+    data = np.random.default_rng(42).integers(0, 256, (3, 7, channels), dtype=np.uint8)
+    if channels == 4:
+        data[0, :3, 3] = [0, 127, 255]
+    original = data.copy()
+    rgb = Image(data[..., 2::-1].copy())
+    img = Image(data, color_space=color_space)
+    expected = adjust(rgb)
+    result = adjust(img)
+
+    assert result.color_space == color_space
+    assert result.mode == img.mode
+    assert result.shape == img.shape
+    assert not np.shares_memory(result.data, data)
+    np.testing.assert_array_equal(result.data[..., :3], expected.data[..., ::-1])
+    if channels == 4:
+        np.testing.assert_array_equal(result.data[..., 3], original[..., 3])
+    np.testing.assert_array_equal(data, original)
+
+
 # --- Augmentation tests ---
 
 class TestColorJitter:
@@ -618,6 +709,39 @@ class TestColorJitter:
                       hue=-0.2 if 3 in order else 0.0, order=order)
         jitter = ColorJitter()
         _assert_rgba_adjustment(lambda img: jitter(img, params=params))
+
+    @pytest.mark.parametrize("channels", [3, 4])
+    @pytest.mark.parametrize("order", [[0, 2, 1, 3], [2, 1, 3, 0], [3, 1, 2, 0]])
+    def test_mixed_orders_match_separate_passes(self, channels, order):
+        # 21 pixels cover a full NEON block and the floating-point tail.
+        data = np.random.default_rng(42).integers(0, 256, (3, 7, channels), dtype=np.uint8)
+        original = data.copy()
+        params = dict(brightness=-0.1, contrast=0.8, saturation=1.4, hue=-0.2, order=order)
+        jitter = ColorJitter()
+        result = jitter(Image.frombuffer(data), params=params)
+
+        # These orders separate the two linear operations. Contrast uses
+        # the mean after the previous linear pass, or the original mean.
+        rgb = Image(original[..., :3].copy())
+        pivot = rgb.data.mean(dtype=np.float32)
+        for op in order:
+            if op == 0:
+                rgb = rgb.adjust_brightness(params["brightness"])
+                pivot = rgb.data.mean(dtype=np.float32)
+            elif op == 1:
+                values = pivot + (rgb.data.astype(np.float32) - pivot) * np.float32(params["contrast"])
+                rgb = Image(values.astype(np.uint8))
+            elif op == 2:
+                # Use the same backend's saturation rounding in a single out-of-place pass.
+                rgb = jitter(rgb, params=dict(brightness=0.0, contrast=1.0,
+                                              saturation=params["saturation"], hue=0.0, order=[2]))
+            else:
+                rgb = rgb.adjust_hue(params["hue"])
+
+        expected = original.copy()
+        expected[..., :3] = rgb.data
+        np.testing.assert_array_equal(result.data, expected)
+        np.testing.assert_array_equal(data, original)
 
     @pytest.mark.parametrize("channels", [1, 2, 5])
     @pytest.mark.parametrize("saturation, hue, order", [(0.0, 0.0, [2]), (1.0, 0.1, [3])])
